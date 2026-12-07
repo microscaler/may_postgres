@@ -1,7 +1,7 @@
 use crate::cancel_query;
 use crate::codec::BackendMessages;
 use crate::config::Host;
-use crate::connection::{Connection, Request, RequestMessages, ResponseSender};
+use crate::connection::{Connection, Request, RequestMessages};
 use crate::copy_out::CopyOutStream;
 use crate::query::RowStream;
 use crate::simple_query::SimpleQueryStream;
@@ -12,7 +12,7 @@ use crate::{
 };
 use bytes::{Buf, BytesMut};
 use fallible_iterator::FallibleIterator;
-use may::sync::spsc;
+use may::sync::mpsc;
 use postgres_protocol::message::backend::Message;
 use spin::Mutex;
 
@@ -22,10 +22,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::connection::ResponseResult;
+
 pub struct Responses {
     tag: usize,
     cur: BackendMessages,
-    rx: Rc<spsc::Receiver<BackendMessages>>,
+    rx: Rc<mpsc::Receiver<ResponseResult>>,
 }
 
 impl Responses {
@@ -36,12 +38,16 @@ impl Responses {
                 Some((_, Message::ErrorResponse(body))) => return Err(Error::db(body)),
                 Some((_, message)) => return Ok(message),
                 None => match self.rx.recv() {
-                    Ok(messages) => {
+                    Ok(Ok(messages)) => {
                         if messages.tag != self.tag {
                             continue;
                         }
                         self.cur = messages
                     }
+                    // The connection I/O loop exited and failed this pending
+                    // request. The error is untagged — the connection is dead,
+                    // every outstanding request on it fails the same way.
+                    Ok(Err(e)) => return Err(e),
                     Err(_) => return Err(Error::closed()),
                 },
             }
@@ -63,17 +69,24 @@ pub struct InnerClient {
 
 struct CoChannel {
     tag: Cell<usize>,
-    rx: Rc<spsc::Receiver<BackendMessages>>,
-    tx: ResponseSender,
+    rx: Rc<mpsc::Receiver<ResponseResult>>,
+    tx: mpsc::Sender<ResponseResult>,
 }
 
 impl CoChannel {
-    fn sender(&self) -> ResponseSender {
-        // The response channel is genuinely single-producer (the connection
-        // loop) and single-consumer (this client handle), so it is an spsc
-        // channel. Its Sender is !Sync - its push is unsynchronised - so it
-        // crosses to the io coroutine inside an Arc<Mutex>; the lock is
-        // uncontended because that loop is the only place that pushes.
+    fn sender(&self) -> mpsc::Sender<ResponseResult> {
+        // Shared ownership, not a transmuted borrow. The old 'static borrow
+        // relied on the client outliving every queued request, which drop
+        // breaks - the io coroutine would then push responses through a
+        // dangling pointer into freed Client memory.
+        //
+        // An mpsc channel, not spsc: the io coroutine is not the only
+        // producer. When the connection dies, the coroutine fails in-flight
+        // responses (`fail_pending_responses`) while a caller whose request
+        // lost the race to `dead` fails its own queued request
+        // (`fail_queued_requests`), both on this channel and on different
+        // threads. spsc's push is unsynchronised; may 0.3.52 made its Sender
+        // !Sync, which turned that race into a compile error.
         self.tx.clone()
     }
 
@@ -83,7 +96,7 @@ impl CoChannel {
         tag
     }
 
-    fn receiver(&self) -> Rc<spsc::Receiver<BackendMessages>> {
+    fn receiver(&self) -> Rc<mpsc::Receiver<ResponseResult>> {
         self.rx.clone()
     }
 }
@@ -91,8 +104,8 @@ impl CoChannel {
 impl InnerClient {
     /// ignore the result
     pub fn raw_send(&self, messages: RequestMessages) -> Result<(), Error> {
-        let (sender, _rx) = spsc::channel();
-        let request = Request::new(0, messages, Arc::new(Mutex::new(sender)));
+        let (sender, _rx) = mpsc::channel();
+        let request = Request::new(0, messages, sender);
         self.sender.send(request);
         Ok(())
     }
@@ -157,14 +170,10 @@ unsafe impl Send for Client {}
 impl Clone for Client {
     fn clone(&self) -> Client {
         let co_ch = {
-            let (tx, rx) = spsc::channel();
+            let (tx, rx) = mpsc::channel();
             let rx = Rc::new(rx);
             let tag = Cell::new(0);
-            CoChannel {
-                tag,
-                rx,
-                tx: Arc::new(Mutex::new(tx)),
-            }
+            CoChannel { tag, rx, tx }
         };
         Client {
             inner: self.inner.clone(),
@@ -186,24 +195,10 @@ impl Client {
     /// so `LISTEN` could be issued but nothing could ever be observed.
     ///
     /// The queue is unbounded and is only drained by the caller, so a client
-    /// that issues `LISTEN` and never reads will grow it without limit. Poll it
-    /// as part of the same loop that does the work, or wait for the next
-    /// notification with [`Client::next_notification`]:
-    ///
-    /// ```no_run
-    /// # fn main() -> Result<(), may_postgres::Error> {
-    /// let client = may_postgres::connect("host=localhost user=postgres")?;
-    /// client.batch_execute("LISTEN my_channel")?;
-    ///
-    /// loop {
-    ///     // Any round trip lets the connection surface pending notifications.
-    ///     client.batch_execute("SELECT 1")?;
-    ///     while let Some(notification) = client.notifications().pop() {
-    ///         println!("{}: {}", notification.channel(), notification.payload());
-    ///     }
-    /// }
-    /// # }
-    /// ```
+    /// that issues `LISTEN` and never reads will grow it without limit. The
+    /// connection fills it as notifications arrive, without any request from
+    /// the client; to wait for the next one rather than poll, use
+    /// [`Client::next_notification`].
     #[inline]
     pub fn notifications(&self) -> &may::queue::mpsc::Queue<Notification> {
         self.inner.sender.notifications().queue()
@@ -223,11 +218,12 @@ impl Client {
     /// let client = may_postgres::connect("host=localhost user=postgres")?;
     /// client.batch_execute("LISTEN my_channel")?;
     ///
-    /// loop {
+    /// while !client.is_closed() {
     ///     if let Some(n) = client.next_notification(Duration::from_secs(1)) {
     ///         println!("{}: {}", n.channel(), n.payload());
     ///     }
     /// }
+    /// # Ok(())
     /// # }
     /// ```
     pub fn next_notification(&self, timeout: std::time::Duration) -> Option<Notification> {
@@ -237,38 +233,34 @@ impl Client {
             if let Some(n) = notifications.queue().pop() {
                 return Some(n);
             }
-            if notifications.is_closed() {
+            if self.is_closed() {
                 // Pass the wake-up on, so every waiter on this connection
                 // returns rather than one of them.
-                notifications.ready().post();
+                notifications.wake();
                 return notifications.queue().pop();
             }
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 return notifications.queue().pop();
             }
-            // may keeps park timeouts in whole milliseconds and, up to 0.3.51,
-            // truncates a shorter one to "no timeout", so a wait under 1 ms
-            // would never return: never ask for less than 1 ms.
+            // may keeps park timeouts in whole milliseconds, and releases up to
+            // 0.3.51 truncate anything shorter to "no timeout" (the wait would
+            // never return): never ask it for less than 1 ms.
             let left = left.max(std::time::Duration::from_millis(1));
-            if !notifications.ready().wait_timeout(left) {
+            if !notifications.wait(left) {
                 return notifications.queue().pop();
             }
-            // A permit can outnumber queued notifications when the queue was
-            // also drained with `notifications()`; loop and re-check.
+            // A signal can outlive its notification when the queue was also
+            // drained with `notifications().pop()`; loop and re-check.
         }
     }
 
     pub(crate) fn new(sender: Connection, process_id: i32, secret_key: i32) -> Client {
         let co_ch = {
-            let (tx, rx) = spsc::channel();
+            let (tx, rx) = mpsc::channel();
             let rx = Rc::new(rx);
             let tag = Cell::new(0);
-            CoChannel {
-                tag,
-                rx,
-                tx: Arc::new(Mutex::new(tx)),
-            }
+            CoChannel { tag, rx, tx }
         };
         Client {
             inner: Arc::new(InnerClient {
@@ -572,9 +564,17 @@ impl Client {
 
     /// Determines if the connection to the server has already closed.
     ///
-    /// In that case, all future queries will fail.
+    /// In that case, all future queries will fail — fast, with a
+    /// connection-closed error, rather than blocking. Pool implementations can
+    /// use this to retire a dead client before dispatching work to it.
     pub fn is_closed(&self) -> bool {
-        self.inner.sender.is_closed()
+        self.inner.sender.is_dead()
+    }
+
+    #[doc(hidden)]
+    #[deprecated(note = "use `is_closed`")]
+    pub fn _is_closed(&self) -> bool {
+        self.is_closed()
     }
 
     #[inline]

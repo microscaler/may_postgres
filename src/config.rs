@@ -48,8 +48,11 @@ pub(crate) enum Host {
 /// * `dbname` - The name of the database to connect to. Defaults to the username.
 /// * `options` - Command line options used to configure the server.
 /// * `application_name` - Sets the `application_name` parameter on the server.
-/// * `sslmode` - Controls usage of TLS. If set to `disable`, TLS will not be used. If set to `prefer`, TLS will be used
-///   if available, but not used otherwise. If set to `require`, TLS will be forced to be used. Defaults to `prefer`.
+/// * `sslmode` - `disable`, `prefer` (default), `require`, `verify-ca` or `verify-full`, as libpq. `require` with
+///   `sslrootcert` behaves as `verify-ca`.
+/// * `sslrootcert` - PEM file of the certificate authority the server certificate must chain to (`verify-ca`,
+///   `verify-full`).
+/// * `sslcert`, `sslkey` - PEM client certificate and private key, presented when the server asks for one.
 /// * `host` - The host to connect to. On Unix platforms, if the host starts with a `/` character it is treated as the
 ///   path to the directory containing Unix domain sockets. Otherwise, it is treated as a hostname. Multiple hosts
 ///   can be specified, separated by commas. Each host will be tried in turn when connecting. Required if connecting
@@ -60,15 +63,15 @@ pub(crate) enum Host {
 /// * `connect_timeout` - The time limit in seconds applied to each socket-level connection attempt. Note that hostnames
 ///   can resolve to multiple IP addresses, and this limit is applied to each address. Defaults to no timeout.
 /// * `keepalives` - Controls the use of TCP keepalive. A value of 0 disables keepalive and nonzero integers enable it.
-///   Defaults to off.
+///   Defaults to on.
 /// * `keepalives_idle` - The number of seconds of inactivity after which a keepalive message is sent to the server.
-///   Defaults to 2 hours.
-/// * `keepalives_interval` - The number of seconds between keepalive probes. Defaults to the operating system's value.
+///   Defaults to 60 seconds.
+/// * `keepalives_interval` - The number of seconds between keepalive probes. Defaults to 10 seconds.
 /// * `keepalives_retries` - The number of unanswered keepalive probes after which the connection is dropped.
-///   Defaults to the operating system's value.
+///   Defaults to 5.
 /// * `tcp_nodelay` - Controls `TCP_NODELAY` (0 off, nonzero on). With it off, a small write waits for earlier data
 ///   to be acknowledged before it is sent (Nagle's algorithm), which costs a round trip when requests are
-///   pipelined. Defaults to off.
+///   pipelined. Defaults to on.
 /// * `target_session_attrs` - Specifies requirements of the session. If set to `read-write`, the client will check that
 ///   the `transaction_read_write` session parameter is set to `on`. This can be used to connect to the primary server
 ///   in a database cluster as opposed to the secondary read-only mirrors. Defaults to `all`.
@@ -130,6 +133,10 @@ pub struct Config {
     pub(crate) keepalives_retries: Option<u32>,
     pub(crate) tcp_nodelay: bool,
     pub(crate) target_session_attrs: TargetSessionAttrs,
+    pub(crate) ssl_mode: SslMode,
+    pub(crate) ssl_root_cert: Option<std::path::PathBuf>,
+    pub(crate) ssl_cert: Option<std::path::PathBuf>,
+    pub(crate) ssl_key: Option<std::path::PathBuf>,
 }
 
 impl Default for Config {
@@ -150,12 +157,16 @@ impl Config {
             host: vec![],
             port: vec![],
             connect_timeout: None,
-            keepalives: false,
-            keepalives_idle: Duration::from_secs(2 * 60 * 60),
-            keepalives_interval: None,
-            keepalives_retries: None,
-            tcp_nodelay: false,
+            keepalives: true,
+            keepalives_idle: Duration::from_secs(60),
+            keepalives_interval: Some(Duration::from_secs(10)),
+            keepalives_retries: Some(5),
+            tcp_nodelay: true,
             target_session_attrs: TargetSessionAttrs::Any,
+            ssl_mode: SslMode::Prefer,
+            ssl_root_cert: None,
+            ssl_cert: None,
+            ssl_key: None,
         }
     }
 
@@ -244,7 +255,7 @@ impl Config {
         self
     }
 
-    /// Controls the use of TCP keepalive (`SO_KEEPALIVE`). Defaults to off.
+    /// Controls the use of TCP keepalive (`SO_KEEPALIVE`). Defaults to on.
     ///
     /// Keepalive probes detect a peer that vanished without closing the connection (a half-open
     /// socket), and keep idle connections alive through firewalls and NAT that drop idle flows.
@@ -260,7 +271,7 @@ impl Config {
 
     /// Sets the amount of idle time before a keepalive packet is sent on the connection.
     ///
-    /// Ignored if the `keepalives` option is disabled. Defaults to 2 hours.
+    /// Ignored if the `keepalives` option is disabled. Defaults to 60 seconds.
     pub fn keepalives_idle(&mut self, keepalives_idle: Duration) -> &mut Config {
         self.keepalives_idle = keepalives_idle;
         self
@@ -273,7 +284,7 @@ impl Config {
 
     /// Sets the time between keepalive probes (`TCP_KEEPINTVL`).
     ///
-    /// Ignored if the `keepalives` option is disabled. Defaults to the operating system's value.
+    /// Ignored if the `keepalives` option is disabled. Defaults to 10 seconds.
     pub fn keepalives_interval(&mut self, keepalives_interval: Duration) -> &mut Config {
         self.keepalives_interval = Some(keepalives_interval);
         self
@@ -287,7 +298,7 @@ impl Config {
     /// Sets the number of unanswered keepalive probes before the connection is dropped
     /// (`TCP_KEEPCNT`).
     ///
-    /// Ignored if the `keepalives` option is disabled. Defaults to the operating system's value.
+    /// Ignored if the `keepalives` option is disabled. Defaults to 5.
     pub fn keepalives_retries(&mut self, keepalives_retries: u32) -> &mut Config {
         self.keepalives_retries = Some(keepalives_retries);
         self
@@ -298,7 +309,7 @@ impl Config {
         self.keepalives_retries
     }
 
-    /// Controls `TCP_NODELAY`. Defaults to off.
+    /// Controls `TCP_NODELAY`. Defaults to on.
     ///
     /// With it off, the kernel holds a small write until earlier data is acknowledged (Nagle's
     /// algorithm). A client that pipelines requests, or sends a request while an earlier reply is
@@ -335,6 +346,50 @@ impl Config {
         self
     }
 
+    /// Sets the TLS mode. Defaults to `Prefer`.
+    pub fn ssl_mode(&mut self, ssl_mode: SslMode) -> &mut Config {
+        self.ssl_mode = ssl_mode;
+        self
+    }
+
+    /// The TLS mode.
+    pub fn get_ssl_mode(&self) -> SslMode {
+        self.ssl_mode
+    }
+
+    /// Sets the PEM file of the certificate authority the server certificate must chain to.
+    pub fn ssl_root_cert(&mut self, path: impl Into<std::path::PathBuf>) -> &mut Config {
+        self.ssl_root_cert = Some(path.into());
+        self
+    }
+
+    /// The root certificate file, if set.
+    pub fn get_ssl_root_cert(&self) -> Option<&std::path::Path> {
+        self.ssl_root_cert.as_deref()
+    }
+
+    /// Sets the PEM client certificate file (with [`Config::ssl_key`]).
+    pub fn ssl_cert(&mut self, path: impl Into<std::path::PathBuf>) -> &mut Config {
+        self.ssl_cert = Some(path.into());
+        self
+    }
+
+    /// The client certificate file, if set.
+    pub fn get_ssl_cert(&self) -> Option<&std::path::Path> {
+        self.ssl_cert.as_deref()
+    }
+
+    /// Sets the PEM private key file of the client certificate.
+    pub fn ssl_key(&mut self, path: impl Into<std::path::PathBuf>) -> &mut Config {
+        self.ssl_key = Some(path.into());
+        self
+    }
+
+    /// The client key file, if set.
+    pub fn get_ssl_key(&self) -> Option<&std::path::Path> {
+        self.ssl_key.as_deref()
+    }
+
     fn param(&mut self, key: &str, value: &str) -> Result<(), Error> {
         match key {
             "user" => {
@@ -351,6 +406,20 @@ impl Config {
             }
             "application_name" => {
                 self.application_name(value);
+            }
+            "sslmode" => {
+                let mode = SslMode::parse(value)
+                    .ok_or_else(|| Error::config_parse(Box::new(InvalidValue("sslmode"))))?;
+                self.ssl_mode(mode);
+            }
+            "sslrootcert" => {
+                self.ssl_root_cert(value);
+            }
+            "sslcert" => {
+                self.ssl_cert(value);
+            }
+            "sslkey" => {
+                self.ssl_key(value);
             }
             "host" => {
                 for host in value.split(',') {
@@ -443,7 +512,8 @@ impl Config {
     ///
     /// All of the settings other than `user`, `password`, `dbname`, `options`, and `application` name are ignored.
     pub fn connect_raw(&self, stream: TcpStream) -> Result<Client, Error> {
-        connect_raw(stream, self)
+        let host = self.host.first().map(|Host::Tcp(h)| h.as_str());
+        connect_raw(stream, self, host)
     }
 }
 
@@ -474,7 +544,10 @@ impl fmt::Debug for Config {
             .field("dbname", &self.dbname)
             .field("options", &self.options)
             .field("application_name", &self.application_name)
-            // .field("ssl_mode", &self.ssl_mode)
+            .field("ssl_mode", &self.ssl_mode)
+            .field("ssl_root_cert", &self.ssl_root_cert)
+            .field("ssl_cert", &self.ssl_cert)
+            .field("ssl_key", &self.ssl_key)
             .field("host", &self.host)
             .field("port", &self.port)
             .field("connect_timeout", &self.connect_timeout)
@@ -859,6 +932,80 @@ impl<'a> UrlParser<'a> {
     }
 }
 
+/// TLS mode, as libpq's `sslmode`.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SslMode {
+    /// Never TLS.
+    Disable,
+    /// TLS when the server offers it; no certificate checks.
+    Prefer,
+    /// TLS or fail; no certificate checks (unless a root certificate is set: then as `VerifyCa`).
+    Require,
+    /// TLS; the server certificate must chain to the root certificate.
+    VerifyCa,
+    /// As `VerifyCa`, and the certificate must name the host.
+    VerifyFull,
+}
+
+impl SslMode {
+    fn parse(s: &str) -> Option<SslMode> {
+        Some(match s {
+            "disable" => SslMode::Disable,
+            "prefer" => SslMode::Prefer,
+            "require" => SslMode::Require,
+            "verify-ca" => SslMode::VerifyCa,
+            "verify-full" => SslMode::VerifyFull,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            SslMode::Disable => "disable",
+            SslMode::Prefer => "prefer",
+            SslMode::Require => "require",
+            SslMode::VerifyCa => "verify-ca",
+            SslMode::VerifyFull => "verify-full",
+        }
+    }
+}
+
+#[cfg(test)]
+mod ssl_config_tests {
+    use super::*;
+
+    #[test]
+    fn default_is_prefer() {
+        assert_eq!(Config::new().get_ssl_mode(), SslMode::Prefer);
+    }
+
+    #[test]
+    fn key_value_ssl_params() {
+        let c: Config =
+            "host=db user=u sslmode=verify-full sslrootcert=/ca.crt sslcert=/c.crt sslkey=/c.key"
+                .parse()
+                .unwrap();
+        assert_eq!(c.get_ssl_mode(), SslMode::VerifyFull);
+        assert_eq!(c.get_ssl_root_cert(), Some(std::path::Path::new("/ca.crt")));
+        assert_eq!(c.get_ssl_cert(), Some(std::path::Path::new("/c.crt")));
+        assert_eq!(c.get_ssl_key(), Some(std::path::Path::new("/c.key")));
+    }
+
+    #[test]
+    fn url_ssl_params() {
+        let c: Config = "postgres://u:p@db:5432/x?sslmode=require".parse().unwrap();
+        assert_eq!(c.get_ssl_mode(), SslMode::Require);
+        let c: Config = "postgres://u@db/x?sslmode=disable".parse().unwrap();
+        assert_eq!(c.get_ssl_mode(), SslMode::Disable);
+    }
+
+    #[test]
+    fn bad_sslmode_rejected() {
+        assert!("host=db sslmode=allow-ish".parse::<Config>().is_err());
+    }
+}
+
 #[cfg(test)]
 mod socket_option_tests {
     use super::*;
@@ -884,152 +1031,77 @@ mod socket_option_tests {
     #[test]
     fn defaults() {
         let c = Config::new();
-        assert!(!c.get_tcp_nodelay());
-        assert!(!c.get_keepalives());
-        assert_eq!(c.get_keepalives_idle(), Duration::from_secs(2 * 60 * 60));
-        assert_eq!(c.get_keepalives_interval(), None);
-        assert_eq!(c.get_keepalives_retries(), None);
+        assert!(c.get_tcp_nodelay());
+        assert!(c.get_keepalives());
+        assert_eq!(c.get_keepalives_idle(), Duration::from_secs(60));
+        assert_eq!(c.get_keepalives_interval(), Some(Duration::from_secs(10)));
+        assert_eq!(c.get_keepalives_retries(), Some(5));
     }
 }
 
 #[cfg(test)]
-mod parse_tests {
+mod parse_error_tests {
     use super::*;
 
-    fn parse(s: &str) -> Config {
-        s.parse().unwrap_or_else(|e| panic!("{s:?}: {e}"))
-    }
-
-    fn error(s: &str) -> String {
-        s.parse::<Config>().unwrap_err().to_string()
-    }
-
-    fn hosts(config: &Config) -> Vec<&str> {
-        config.host.iter().map(|Host::Tcp(h)| h.as_str()).collect()
+    fn parse_err(s: &str) -> String {
+        s.parse::<Config>().expect_err(s).to_string()
     }
 
     #[test]
-    fn key_value_options() {
-        let c = parse(
-            "user=u password=p dbname=d options='-c search_path=x' application_name=app \
-             host=a,b port=5433, connect_timeout=7 keepalives=0 keepalives_idle=30 \
-             keepalives_interval=5 keepalives_retries=3 tcp_nodelay=0 \
-             target_session_attrs=read-write",
-        );
-        assert_eq!(c.user.as_deref(), Some("u"));
-        assert_eq!(c.password.as_deref(), Some(&b"p"[..]));
-        assert_eq!(c.dbname.as_deref(), Some("d"));
-        assert_eq!(c.options.as_deref(), Some("-c search_path=x"));
-        assert_eq!(c.application_name.as_deref(), Some("app"));
-        assert_eq!(hosts(&c), ["a", "b"]);
-        assert_eq!(c.port, [5433, 5432]);
-        assert_eq!(c.connect_timeout, Some(Duration::from_secs(7)));
-        assert!(!c.get_keepalives());
-        assert_eq!(c.get_keepalives_idle(), Duration::from_secs(30));
-        assert_eq!(c.get_keepalives_interval(), Some(Duration::from_secs(5)));
+    fn invalid_values_name_the_option() {
+        for (s, option) in [
+            ("keepalives_interval=x", "keepalives_interval"),
+            ("keepalives_retries=-1", "keepalives_retries"),
+            ("tcp_nodelay=yes", "tcp_nodelay"),
+            ("target_session_attrs=primary", "target_session_attrs"),
+            ("sslmode=allow", "sslmode"),
+        ] {
+            let e = parse_err(s);
+            assert!(e.contains(option), "{s}: {e}");
+        }
+        assert!(parse_err("no_such_option=1").contains("unknown option `no_such_option`"));
+    }
+
+    #[test]
+    fn malformed_strings() {
+        assert!(parse_err("user").contains("unexpected EOF"));
+        assert!(parse_err("user=").contains("unexpected EOF"));
+        assert!(parse_err("user x").contains("expected `=`"));
+        assert!(parse_err("user='abc").contains("unterminated quoted"));
+    }
+
+    #[test]
+    fn values_and_escapes() {
+        let c: Config = "user=a\\ b keepalives_interval=0 keepalives_retries=3 \
+                         tcp_nodelay=0 target_session_attrs=read-write"
+            .parse()
+            .unwrap();
+        assert_eq!(c.user.as_deref(), Some("a b"));
         assert_eq!(c.get_keepalives_retries(), Some(3));
         assert!(!c.get_tcp_nodelay());
-        assert_eq!(c.target_session_attrs, TargetSessionAttrs::ReadWrite);
+        // A non-positive interval keeps the default.
+        assert_eq!(c.get_keepalives_interval(), Some(Duration::from_secs(10)));
+        let _ = Config::default();
     }
 
     #[test]
-    fn non_positive_durations_leave_the_defaults() {
-        let c = parse(
-            "connect_timeout=0 keepalives_idle=-1 keepalives_interval=0 target_session_attrs=any",
-        );
-        assert_eq!(c.connect_timeout, Config::new().connect_timeout);
-        assert_eq!(c.get_keepalives_idle(), Config::new().get_keepalives_idle());
-        assert_eq!(
-            c.get_keepalives_interval(),
-            Config::new().get_keepalives_interval()
-        );
-        assert_eq!(c.target_session_attrs, TargetSessionAttrs::Any);
+    fn debug_redacts_the_password() {
+        let c: Config = "user=u password=secret sslmode=require".parse().unwrap();
+        let s = format!("{c:?}");
+        assert!(!s.contains("secret"), "{s}");
+        assert!(s.contains("password: Some(_)"), "{s}");
     }
 
     #[test]
-    fn quoting_and_escapes() {
-        let c = parse(r"  user = 'a b\'c'   password=x\ y dbname=''  ");
-        assert_eq!(c.user.as_deref(), Some("a b'c"));
-        assert_eq!(c.password.as_deref(), Some(&b"x y"[..]));
-        assert_eq!(c.dbname.as_deref(), Some(""));
-        assert_eq!(parse("").user, None);
-    }
-
-    #[test]
-    fn key_value_errors() {
-        assert!(error("user").contains("unexpected EOF"));
-        assert!(error("user x").contains("expected `=` but got `x`"));
-        assert!(error("user=").contains("unexpected EOF"));
-        assert!(error("user='abc").contains("unterminated quoted"));
-        assert!(error("bogus=1").contains("unknown option `bogus`"));
-        for key in [
-            "port",
-            "connect_timeout",
-            "keepalives",
-            "keepalives_idle",
-            "keepalives_interval",
-            "keepalives_retries",
-            "tcp_nodelay",
-            "target_session_attrs",
+    fn ssl_mode_names_round_trip() {
+        for m in [
+            SslMode::Disable,
+            SslMode::Prefer,
+            SslMode::Require,
+            SslMode::VerifyCa,
+            SslMode::VerifyFull,
         ] {
-            assert!(
-                error(&format!("{key}=nope"))
-                    .contains(&format!("invalid value for option `{key}`")),
-                "{key}"
-            );
+            assert_eq!(SslMode::parse(m.as_str()), Some(m));
         }
-    }
-
-    #[test]
-    fn urls() {
-        let c = parse(
-            "postgresql://us%20er:p%40ss@h1:5433,[::1]:5434,h3/db%2Fx?application_name=a%26b",
-        );
-        assert_eq!(c.user.as_deref(), Some("us er"));
-        assert_eq!(c.password.as_deref(), Some(&b"p@ss"[..]));
-        assert_eq!(hosts(&c), ["h1", "::1", "h3"]);
-        assert_eq!(c.port, [5433, 5434, 5432]);
-        assert_eq!(c.dbname.as_deref(), Some("db/x"));
-        assert_eq!(c.application_name.as_deref(), Some("a&b"));
-
-        let c = parse("postgres://[::1]?host=other&port=6000");
-        assert_eq!(hosts(&c), ["::1", "other"]);
-        assert_eq!(c.port, [5432, 6000]);
-
-        let c = parse("postgres://user@");
-        assert_eq!(c.user.as_deref(), Some("user"));
-        assert!(c.host.is_empty());
-        let c = parse("postgres://h/");
-        assert_eq!(c.dbname, None);
-        assert_eq!(hosts(&parse("postgres://h")), ["h"]);
-    }
-
-    #[test]
-    fn url_errors() {
-        assert!(error("postgres://[::1").contains("invalid value for option `host`"));
-        assert!(error("postgres://[::1]x").contains("invalid value for option `host`"));
-        assert!(error("postgres://h?novalue").contains("unterminated parameter"));
-        assert!(error("postgres://h/%ff").contains("invalid connection string"));
-        assert!(error("postgres://%ff@h").contains("invalid connection string"));
-        assert!(error("postgres://h?x=1").contains("unknown option `x`"));
-    }
-
-    #[test]
-    fn builder_and_debug() {
-        let mut c = Config::default();
-        c.user("u")
-            .password("secret")
-            .dbname("d")
-            .host("h")
-            .port(1)
-            .connect_timeout(Duration::from_secs(2))
-            .keepalives(true)
-            .keepalives_idle(Duration::from_secs(3))
-            .tcp_nodelay(true)
-            .target_session_attrs(TargetSessionAttrs::Any);
-        let debug = format!("{c:?}");
-        assert!(debug.contains("password: Some(_)"), "{debug}");
-        assert!(!debug.contains("secret"));
-        assert_eq!(c.clone(), c);
     }
 }

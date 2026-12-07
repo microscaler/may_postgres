@@ -173,6 +173,10 @@ jobs:
       - name: Suite under coverage
         run: cargo llvm-cov --no-report nextest --workspace
 
+      # tests/tls.rs is skipped without its own TLS and plaintext servers; run.sh starts them.
+      - name: TLS suite under coverage
+        run: CARGO_TEST="cargo llvm-cov --no-report" bash tests/tls/run.sh
+
       - name: Coverage report
         shell: bash
         run: |
