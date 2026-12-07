@@ -16,7 +16,7 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches: [master, integration/microscaler-fork]
     paths-ignore:
       - '**.md'
   pull_request:
@@ -25,6 +25,8 @@ on:
   workflow_dispatch:
 
 env:
+  # tests/severed_connection.rs proxies to this port (defaults to 5432); the suite's server is on 5433.
+  TEST_PG_PORT: "5433"
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
