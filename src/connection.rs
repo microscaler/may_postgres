@@ -1,15 +1,13 @@
+use crate::tls::{tls_read, tls_write, PgStream};
 use bytes::{Buf, BufMut, BytesMut};
 use fallible_iterator::FallibleIterator;
 use may::coroutine::JoinHandle;
 use may::go;
 use may::io::{WaitIo, WaitIoWaker};
-use may::net::TcpStream;
 use may::queue::mpsc::Queue;
-use may::sync::spsc;
-use may::sync::Semphore;
+use may::sync::mpsc;
 use postgres_protocol::message::backend::Message;
 use postgres_protocol::message::frontend;
-use spin::Mutex;
 
 use crate::codec::{BackendMessage, BackendMessages, FrontendMessage};
 use crate::copy_in::CopyInReceiver;
@@ -27,30 +25,30 @@ pub enum RequestMessages {
     CopyIn(CopyInReceiver),
 }
 
-/// Owned, shareable handle to one client handle's response channel.
+/// What the connection coroutine sends back to a waiting `Responses::next`.
 ///
-/// The response channel is single-producer (only the connection loop pushes)
-/// and single-consumer (only the client handle reads), which is exactly what
-/// `spsc` is for. Its `Sender` is neither cloneable nor `Sync` - `push` is
-/// unsynchronised - so it reaches the io coroutine behind an `Arc<Mutex>`.
-/// The lock is uncontended by construction: `decode_messages` is its only
-/// lock site, and every request carrying this handle belongs to one
-/// connection, whose loop is the only sender. Hence the spin lock.
-///
-/// Shared ownership, not a transmuted borrow: requests can sit in the queues
-/// after the originating Client is dropped, so a borrow here would dangle
-/// into freed Client memory the moment drop stopped being an instant kill.
-pub(crate) type ResponseSender = Arc<Mutex<spsc::Sender<BackendMessages>>>;
+/// `Err` is sent exactly once per pending request when the I/O loop exits, so
+/// a caller blocked on `rx.recv()` wakes with a connection-closed error
+/// instead of waiting forever on a channel whose only producer is gone.
+pub type ResponseResult = Result<BackendMessages, Error>;
 
 pub struct Request {
     tag: usize,
     messages: RequestMessages,
-    sender: ResponseSender,
+    // OWNED (shared) sender, never a transmuted borrow: requests can sit in
+    // the queues after the originating Client is dropped, so a borrow here
+    // would dangle into freed Client memory the moment drop stopped being
+    // an instant kill.
+    sender: mpsc::Sender<ResponseResult>,
 }
 
 impl Request {
     #[inline]
-    pub fn new(tag: usize, messages: RequestMessages, sender: ResponseSender) -> Request {
+    pub fn new(
+        tag: usize,
+        messages: RequestMessages,
+        sender: mpsc::Sender<ResponseResult>,
+    ) -> Request {
         Request {
             tag,
             messages,
@@ -61,49 +59,73 @@ impl Request {
 
 pub struct Response {
     tag: usize,
-    tx: ResponseSender,
+    tx: mpsc::Sender<ResponseResult>,
 }
 
 /// Asynchronous notifications delivered by the server: a queue the connection
-/// coroutine fills and the client drains, and a count of pushes a consumer can
-/// park on instead of polling the queue.
+/// coroutine fills and the client drains, plus a signal a consumer can park on
+/// instead of polling the queue.
+///
+/// The signal is a channel with at most one unit in it, not a `Semphore`: may's
+/// `Semphore::wait_timeout` leaves the waiter's blocker in the semaphore's queue
+/// on every timeout, freed only by a later `post`, so a consumer that waits in
+/// short slices between rare notifications grew without bound (about 3 KB/s at
+/// 50 ms slices: LifeReflector was OOM-killed daily). A channel keeps a single
+/// waiter slot and clears it on timeout.
 pub(crate) struct Notifications {
     queue: Queue<Notification>,
-    ready: Semphore,
-    /// Set when the connection coroutine exits.
-    closed: AtomicBool,
+    /// Set when a unit is in the channel; at most one is ever queued, so a
+    /// consumer that only drains `queue` costs nothing per notification.
+    signalled: AtomicBool,
+    ready_tx: std::sync::Mutex<mpsc::Sender<()>>,
+    ready_rx: may::sync::Mutex<mpsc::Receiver<()>>,
 }
 
 impl Notifications {
     fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
         Notifications {
             queue: Queue::new(),
-            ready: Semphore::new(0),
-            closed: AtomicBool::new(false),
+            signalled: AtomicBool::new(false),
+            ready_tx: std::sync::Mutex::new(tx),
+            ready_rx: may::sync::Mutex::new(rx),
         }
     }
 
     fn push(&self, notification: Notification) {
         self.queue.push(notification);
-        self.ready.post();
+        self.signal();
     }
 
-    /// The connection closed: no more notifications; wake a consumer.
-    fn close(&self) {
-        self.closed.store(true, Ordering::Release);
-        self.ready.post();
+    /// Wake a consumer without a notification (the connection closed).
+    pub(crate) fn wake(&self) {
+        self.signal();
+    }
+
+    fn signal(&self) {
+        if !self.signalled.swap(true, Ordering::AcqRel) {
+            let tx = self.ready_tx.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = tx.send(());
+        }
+    }
+
+    /// Park until signalled or `timeout` passes; `false` on timeout. One
+    /// consumer waits at a time (the others queue on the receiver's lock).
+    pub(crate) fn wait(&self, timeout: std::time::Duration) -> bool {
+        let rx = self.ready_rx.lock().unwrap_or_else(|p| p.into_inner());
+        match rx.recv_timeout(timeout) {
+            Ok(()) => {
+                // cleared after taking the unit: a push from here on signals again,
+                // and the caller re-checks the queue after this returns
+                self.signalled.store(false, Ordering::Release);
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     pub(crate) fn queue(&self) -> &Queue<Notification> {
         &self.queue
-    }
-
-    pub(crate) fn ready(&self) -> &Semphore {
-        &self.ready
-    }
-
-    pub(crate) fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
     }
 }
 
@@ -124,7 +146,34 @@ pub(crate) struct Connection {
     /// socket. Reaching in from outside (cancelling, or shutting the fd down
     /// from `drop`) corrupts the coroutine mid-flight.
     shutdown: Arc<AtomicBool>,
+    /// Set (only) by the I/O coroutine when its loop has exited, on error, EOF
+    /// or cooperative shutdown. Once set, the connection is permanently dead:
+    /// nothing will ever drain `req_queue` or complete a response again, so
+    /// `send` fails new requests immediately instead of queueing them forever.
+    dead: Arc<AtomicBool>,
+    /// Serializes draining `req_queue` on the death path. The queue is MPSC —
+    /// while the loop runs it is the only consumer; after `dead` is set both
+    /// the exiting coroutine and any sender that lost the race may need to
+    /// drain, and this lock keeps "single consumer" true.
+    drain_lock: Arc<spin::Mutex<()>>,
     id: usize,
+}
+
+/// Pop every queued request and fail its response channel with
+/// [`Error::closed`]. Callers must hold `drain_lock` and only call this after
+/// `dead` is set (the I/O loop must no longer be consuming).
+fn fail_queued_requests(req_queue: &Queue<Request>) {
+    while let Some(req) = req_queue.pop() {
+        req.sender.send(Err(Error::closed())).ok();
+    }
+}
+
+/// Fail every response the server still owed us. Runs once, on the I/O
+/// coroutine's own exit path.
+fn fail_pending_responses(rsp_queue: &mut VecDeque<Response>) {
+    for rsp in rsp_queue.drain(..) {
+        rsp.tx.send(Err(Error::closed())).ok();
+    }
 }
 
 impl Drop for Connection {
@@ -214,9 +263,7 @@ fn decode_messages(
                 };
 
                 messages.tag = response.tag;
-                // Uncontended by construction: this loop is the only writer
-                // of any response channel (see ResponseSender).
-                response.tx.lock().send(messages).ok();
+                response.tx.send(Ok(messages)).ok();
 
                 if request_complete {
                     rsp_queue.pop_front();
@@ -323,24 +370,28 @@ fn process_req(
 }
 
 #[cold]
-fn terminate_connection(stream: &mut TcpStream) {
+fn terminate_connection(stream: &mut PgStream) {
     let mut request = BytesMut::new();
     frontend::terminate(&mut request);
     stream.write_all(&request.freeze()).ok();
-    stream.shutdown(std::net::Shutdown::Both).ok();
+    if let Some(conn) = stream.tls.as_deref_mut() {
+        conn.send_close_notify();
+    }
+    stream.flush().ok();
+    stream.tcp.shutdown(std::net::Shutdown::Both).ok();
 }
 
 #[inline]
 fn connection_loop(
-    stream: &mut TcpStream,
-    req_queue: Arc<Queue<Request>>,
+    stream: &mut PgStream,
+    req_queue: &Queue<Request>,
+    rsp_queue: &mut VecDeque<Response>,
     mut params: HashMap<String, String>,
     notifications: Arc<Notifications>,
     shutdown: &AtomicBool,
 ) -> Result<(), Error> {
     let mut read_buf = BytesMut::with_capacity(IO_BUF_SIZE);
     let mut write_buf = BytesMut::with_capacity(IO_BUF_SIZE);
-    let mut rsp_queue = VecDeque::with_capacity(512);
     let mut pending_copy_in: Option<CopyInReceiver> = None;
 
     let mut io_events = 1; // allow read
@@ -351,15 +402,10 @@ fn connection_loop(
         if shutdown.load(Ordering::Acquire) {
             return Ok(());
         }
-        let inner_stream = stream.inner_mut();
+        let inner_stream = stream.tcp.inner_mut();
 
-        process_req(
-            &req_queue,
-            &mut rsp_queue,
-            &mut write_buf,
-            &mut pending_copy_in,
-        )
-        .map_err(Error::io)?;
+        process_req(req_queue, rsp_queue, &mut write_buf, &mut pending_copy_in)
+            .map_err(Error::io)?;
         // An in-flight copy may have had more data queued since the last pass.
         let copying = pending_copy_in.is_some();
         drain_copy_in(&mut pending_copy_in, &mut write_buf);
@@ -368,77 +414,161 @@ fn connection_loop(
             // their wake-up has been spent: send them now, or they wait for unrelated socket
             // activity (forever, when the copy never started and the server has nothing more
             // to say).
-            process_req(
-                &req_queue,
-                &mut rsp_queue,
-                &mut write_buf,
-                &mut pending_copy_in,
-            )
-            .map_err(Error::io)?;
+            process_req(req_queue, rsp_queue, &mut write_buf, &mut pending_copy_in)
+                .map_err(Error::io)?;
         }
-        nonblock_write(inner_stream, &mut write_buf).map_err(Error::io)?;
+        match stream.tls.as_deref_mut() {
+            None => nonblock_write(inner_stream, &mut write_buf).map(|_| ()),
+            Some(conn) => tls_write(conn, inner_stream, &mut write_buf),
+        }
+        .map_err(Error::io)?;
 
         let mut read_blocked = true;
         if io_events & 1 != 0 {
-            read_blocked = nonblock_read(inner_stream, &mut read_buf).map_err(Error::io)?;
-            decode_messages(&mut read_buf, &mut rsp_queue, &mut params, &notifications)?;
+            read_blocked = match stream.tls.as_deref_mut() {
+                None => nonblock_read(inner_stream, &mut read_buf),
+                Some(conn) => tls_read(conn, inner_stream, &mut read_buf),
+            }
+            .map_err(Error::io)?;
+            decode_messages(&mut read_buf, rsp_queue, &mut params, &notifications)?;
         }
 
-        io_events = if read_blocked { stream.wait_io() } else { 1 }
+        io_events = if read_blocked {
+            stream.tcp.wait_io()
+        } else {
+            1
+        }
     }
 }
 
 impl Connection {
-    pub(crate) fn new(mut stream: TcpStream, parameters: HashMap<String, String>) -> Connection {
+    pub(crate) fn new(mut stream: PgStream, parameters: HashMap<String, String>) -> Connection {
         use std::os::fd::AsRawFd;
-        let id = stream.as_raw_fd() as usize;
-        let waker = Arc::new(stream.waker());
+        let id = stream.tcp.as_raw_fd() as usize;
+        let waker = Arc::new(stream.tcp.waker());
 
         let req_queue = Arc::new(Queue::new());
         let req_queue_dup = req_queue.clone();
         let notifications = Arc::new(Notifications::new());
         let notifications_dup = notifications.clone();
+        let notifications_exit = notifications.clone();
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_dup = shutdown.clone();
-        let io_handle = go!(move || {
-            let waiters = notifications_dup.clone();
-            if let Err(e) = connection_loop(
-                &mut stream,
-                req_queue_dup,
-                parameters,
-                notifications_dup,
-                &shutdown_dup,
-            ) {
-                log::error!("connection error = {:?}", e);
+        let dead = Arc::new(AtomicBool::new(false));
+        let dead_dup = dead.clone();
+        let drain_lock = Arc::new(spin::Mutex::new(()));
+        let drain_lock_dup = drain_lock.clone();
+        // EXPLICIT stack for the I/O coroutine. Bare go! inherits the
+        // embedder ambient coroutine stack config, and inside BRRTRouter
+        // that proved fatal: a connection spawned at RUNTIME (lifeguard
+        // max-lifetime rotation, 2026-08-30 market wedge) overflowed its
+        // stack and may killed it WITHOUT unwinding - so the exit path
+        // below (mark dead, fail pending) never ran and every request
+        // into that slot hung forever instead of failing fast. Same class
+        // as the may-redis overflow recorded in PriceWhisperer hot_tier.rs.
+        // 1 MiB: 256 KiB still overflowed once in ~8 rotation cycles under the
+        // compressed-lifetime repro, and stack here is cheap at pool scale.
+        let io_stack: usize = std::env::var("MAY_POSTGRES_IO_STACK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0x100000);
+        let io_handle = go!(
+            may::coroutine::Builder::new()
+                .name("pg-io".to_owned())
+                .stack_size(io_stack),
+            move || {
+                let mut rsp_queue: VecDeque<Response> = VecDeque::with_capacity(512);
+                if let Err(e) = connection_loop(
+                    &mut stream,
+                    &req_queue_dup,
+                    &mut rsp_queue,
+                    parameters,
+                    notifications_dup,
+                    &shutdown_dup,
+                ) {
+                    log::error!("connection error = {:?}", e);
+                }
+                // On EVERY exit (error, EOF, cooperative shutdown): the loop will
+                // never write another request or decode another response, so fail
+                // everything that is still waiting. Without this, a caller blocked
+                // in `Responses::next` waits forever — its channel's only producer
+                // is this coroutine — and that wedge is what starved lifeguard's
+                // pool workers (2026-08-29 tickers outage).
+                //
+                // Order matters: mark dead FIRST, so a sender that enqueues after
+                // our drain sees `dead` on its post-push check and drains its own
+                // request; then drain under the lock. SeqCst pairs with the SeqCst
+                // load in `send` (Dekker pattern: push / load-dead on one side,
+                // store-dead / drain on the other) so no push can slip between the
+                // final drain and a stale `dead == false` read.
+                dead_dup.store(true, Ordering::SeqCst);
+                fail_pending_responses(&mut rsp_queue);
+                {
+                    let _g = drain_lock_dup.lock();
+                    fail_queued_requests(&req_queue_dup);
+                }
+                // A consumer parked waiting for a notification would otherwise
+                // wait out its timeout on a connection that will never deliver.
+                notifications_exit.wake();
+                // Send the protocol Terminate and close the socket, on this
+                // coroutine's own stack. This is what releases the server backend
+                // the moment the client goes away, instead of at process exit.
+                terminate_connection(&mut stream);
             }
-            // On BOTH exit paths: send the protocol Terminate and close the
-            // socket, on this coroutine-s own stack. This is what releases the
-            // server backend the moment the client goes away, instead of at
-            // process exit.
-            terminate_connection(&mut stream);
-            waiters.close();
-        });
+        );
 
         Connection {
-            _io_handle: io_handle,
+            // Builder spawn is fallible (stack allocation); a connection we
+            // cannot give a safe stack is a connection we must not hand out.
+            _io_handle: io_handle.expect("spawn pg-io coroutine"),
             req_queue,
             notifications,
             waker,
             shutdown,
+            dead,
+            drain_lock,
             id,
         }
     }
 
     /// send a request to the connection
+    ///
+    /// If the I/O loop has already exited, the request's response channel is
+    /// completed with [`Error::closed`] immediately (fail-fast) instead of
+    /// leaving the request on a queue no coroutine will ever drain.
     #[inline]
     pub fn send(&self, req: Request) {
         self.req_queue.push(req);
         self.waker.wakeup();
+        // Post-push check: either the loop was alive after our push (it will
+        // consume the request normally, or fail it on its own exit drain), or
+        // it was already dead — then nothing consumes the queue anymore and
+        // WE drain it. Both racers may drain; the lock keeps it single-file.
+        // SeqCst pairs with the SeqCst store on the exit path (see above).
+        if self.dead.load(Ordering::SeqCst) {
+            let _g = self.drain_lock.lock();
+            fail_queued_requests(&self.req_queue);
+        }
+    }
+
+    /// `true` once the connection I/O loop has exited; the connection can
+    /// never carry another request and every call on it will fail fast.
+    #[inline]
+    pub fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn id(&self) -> usize {
         self.id
+    }
+
+    /// Asynchronous notifications received from the server.
+    ///
+    /// Populated by `LISTEN`; see [`crate::Client::notifications`].
+    #[inline]
+    pub fn notifications(&self) -> &Notifications {
+        &self.notifications
     }
 
     /// Waker for the connection coroutine.
@@ -450,20 +580,39 @@ impl Connection {
     pub fn waker(&self) -> Arc<WaitIoWaker> {
         self.waker.clone()
     }
+}
 
-    /// Asynchronous notifications received from the server.
-    ///
-    /// Populated by `LISTEN`; see [`crate::Client::notifications`].
-    #[inline]
-    pub(crate) fn notifications(&self) -> &Notifications {
-        &self.notifications
+#[cfg(test)]
+mod notification_signal_tests {
+    use super::Notifications;
+    use std::time::Duration;
+
+    #[test]
+    fn timed_out_waits_leave_nothing_behind() {
+        let n = Notifications::new();
+        for _ in 0..1000 {
+            assert!(!n.wait(Duration::from_millis(1)));
+        }
+        // still wakes on the next signal
+        n.wake();
+        assert!(n.wait(Duration::from_millis(100)));
     }
 
-    /// Whether the connection coroutine has exited: the connection failed or
-    /// the server closed it, so no request can complete any more.
-    #[inline]
-    pub fn is_closed(&self) -> bool {
-        // The coroutine closes its notification queue when the loop exits.
-        self.notifications.is_closed()
+    #[test]
+    fn signals_coalesce_into_one_unit() {
+        let n = Notifications::new();
+        for _ in 0..1000 {
+            n.wake();
+        }
+        assert!(n.wait(Duration::from_millis(100)));
+        assert!(
+            !n.wait(Duration::from_millis(5)),
+            "only one unit is ever queued"
+        );
+        n.wake();
+        assert!(
+            n.wait(Duration::from_millis(100)),
+            "signals again once taken"
+        );
     }
 }
