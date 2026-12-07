@@ -236,7 +236,7 @@ impl Client {
             if self.is_closed() {
                 // Pass the wake-up on, so every waiter on this connection
                 // returns rather than one of them.
-                notifications.ready().post();
+                notifications.wake();
                 return notifications.queue().pop();
             }
             let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -247,11 +247,11 @@ impl Client {
             // 0.3.51 truncate anything shorter to "no timeout" (the wait would
             // never return): never ask it for less than 1 ms.
             let left = left.max(std::time::Duration::from_millis(1));
-            if !notifications.ready().wait_timeout(left) {
+            if !notifications.wait(left) {
                 return notifications.queue().pop();
             }
-            // A permit can outnumber queued notifications when the queue was
-            // also drained with `notifications().pop()`; loop and re-check.
+            // A signal can outlive its notification when the queue was also
+            // drained with `notifications().pop()`; loop and re-check.
         }
     }
 

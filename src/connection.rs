@@ -5,7 +5,7 @@ use may::coroutine::JoinHandle;
 use may::go;
 use may::io::{WaitIo, WaitIoWaker};
 use may::queue::mpsc::Queue;
-use may::sync::{mpsc, Semphore};
+use may::sync::mpsc;
 use postgres_protocol::message::backend::Message;
 use postgres_protocol::message::frontend;
 
@@ -63,37 +63,69 @@ pub struct Response {
 }
 
 /// Asynchronous notifications delivered by the server: a queue the connection
-/// coroutine fills and the client drains, plus a count of pushes a consumer can
-/// park on instead of polling the queue.
+/// coroutine fills and the client drains, plus a signal a consumer can park on
+/// instead of polling the queue.
+///
+/// The signal is a channel with at most one unit in it, not a `Semphore`: may's
+/// `Semphore::wait_timeout` leaves the waiter's blocker in the semaphore's queue
+/// on every timeout, freed only by a later `post`, so a consumer that waits in
+/// short slices between rare notifications grew without bound (about 3 KB/s at
+/// 50 ms slices: LifeReflector was OOM-killed daily). A channel keeps a single
+/// waiter slot and clears it on timeout.
 pub(crate) struct Notifications {
     queue: Queue<Notification>,
-    ready: Semphore,
+    /// Set when a unit is in the channel; at most one is ever queued, so a
+    /// consumer that only drains `queue` costs nothing per notification.
+    signalled: AtomicBool,
+    ready_tx: std::sync::Mutex<mpsc::Sender<()>>,
+    ready_rx: may::sync::Mutex<mpsc::Receiver<()>>,
 }
 
 impl Notifications {
     fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
         Notifications {
             queue: Queue::new(),
-            ready: Semphore::new(0),
+            signalled: AtomicBool::new(false),
+            ready_tx: std::sync::Mutex::new(tx),
+            ready_rx: may::sync::Mutex::new(rx),
         }
     }
 
     fn push(&self, notification: Notification) {
         self.queue.push(notification);
-        self.ready.post();
+        self.signal();
     }
 
     /// Wake a consumer without a notification (the connection closed).
-    fn wake(&self) {
-        self.ready.post();
+    pub(crate) fn wake(&self) {
+        self.signal();
+    }
+
+    fn signal(&self) {
+        if !self.signalled.swap(true, Ordering::AcqRel) {
+            let tx = self.ready_tx.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = tx.send(());
+        }
+    }
+
+    /// Park until signalled or `timeout` passes; `false` on timeout. One
+    /// consumer waits at a time (the others queue on the receiver's lock).
+    pub(crate) fn wait(&self, timeout: std::time::Duration) -> bool {
+        let rx = self.ready_rx.lock().unwrap_or_else(|p| p.into_inner());
+        match rx.recv_timeout(timeout) {
+            Ok(()) => {
+                // cleared after taking the unit: a push from here on signals again,
+                // and the caller re-checks the queue after this returns
+                self.signalled.store(false, Ordering::Release);
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     pub(crate) fn queue(&self) -> &Queue<Notification> {
         &self.queue
-    }
-
-    pub(crate) fn ready(&self) -> &Semphore {
-        &self.ready
     }
 }
 
@@ -538,5 +570,40 @@ impl Connection {
     #[inline]
     pub fn waker(&self) -> Arc<WaitIoWaker> {
         self.waker.clone()
+    }
+}
+
+#[cfg(test)]
+mod notification_signal_tests {
+    use super::Notifications;
+    use std::time::Duration;
+
+    #[test]
+    fn timed_out_waits_leave_nothing_behind() {
+        let n = Notifications::new();
+        for _ in 0..1000 {
+            assert!(!n.wait(Duration::from_millis(1)));
+        }
+        // still wakes on the next signal
+        n.wake();
+        assert!(n.wait(Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn signals_coalesce_into_one_unit() {
+        let n = Notifications::new();
+        for _ in 0..1000 {
+            n.wake();
+        }
+        assert!(n.wait(Duration::from_millis(100)));
+        assert!(
+            !n.wait(Duration::from_millis(5)),
+            "only one unit is ever queued"
+        );
+        n.wake();
+        assert!(
+            n.wait(Duration::from_millis(100)),
+            "signals again once taken"
+        );
     }
 }
